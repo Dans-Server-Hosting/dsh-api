@@ -1080,3 +1080,92 @@ def test_fake_install_keeps_an_awake_wrapper_awake(cluster):
     cluster.install_release(spec, Credentials.generate())
     assert cluster.ops[-1] == ("install_release", "alpha", True)
     assert cluster.statefulset_status("alpha").replicas == 1
+
+
+def _bound(cluster, name="alpha"):
+    cluster.create_tenant_namespace(name)
+    cluster.grant_tenant_access(name)
+
+
+def test_fake_refuses_wrapper_steps_before_there_is_a_wrapper(cluster):
+    """Mirrors the cluster: no StatefulSet, nothing to scale, roll out or restart."""
+    _bound(cluster)
+    with pytest.raises(ClusterError, match="statefulset alpha-omcsi-minecraft-wrapper not found"):
+        cluster.scale_wrapper("alpha", 1)
+    with pytest.raises(ClusterError, match="timed out"):
+        cluster.wait_for_rollout("alpha")
+    with pytest.raises(ClusterError, match="pods alpha-omcsi-minecraft-wrapper-0 not found"):
+        cluster.restart_wrapper_pod("alpha")
+    with pytest.raises(ClusterError, match="could not be reached"):
+        cluster.start_wrapper("alpha")
+
+
+def test_fake_refuses_wrapper_steps_while_the_wrapper_sleeps(cluster):
+    """Installed but at 0 replicas: no pod to wait for, restart or start."""
+    spec = ReleaseSpec(name="alpha", hostname="h", sslip_hostname="s", motd="m")
+    _bound(cluster)
+    cluster.install_release(spec, Credentials.generate())
+    assert cluster.statefulset_status("alpha").replicas == 0
+    with pytest.raises(ClusterError, match="timed out"):
+        cluster.wait_for_rollout("alpha")
+    with pytest.raises(ClusterError, match="pods alpha-omcsi-minecraft-wrapper-0 not found"):
+        cluster.restart_wrapper_pod("alpha")
+    with pytest.raises(ClusterError, match="could not be reached"):
+        cluster.start_wrapper("alpha")
+    # Scaled up but not yet ready: still unreachable.
+    cluster.scale_wrapper("alpha", 1)
+    with pytest.raises(ClusterError, match="could not be reached"):
+        cluster.start_wrapper("alpha")
+    cluster.wait_for_rollout("alpha")
+    cluster.start_wrapper("alpha")
+    assert cluster.wrapper_status("alpha").running
+
+
+def test_fake_reports_no_applied_plugins_from_a_pod_that_is_not_ready(cluster):
+    """The real backend cannot reach /api/plugins/applied without a ready pod."""
+    spec = ReleaseSpec(name="alpha", hostname="h", sslip_hostname="s", motd="m")
+    report = {"selection_sha256": "x", "plugins": {}}
+    cluster.applied["alpha"] = report
+    assert cluster.plugins_applied("alpha") is None  # no wrapper at all
+    _bound(cluster)
+    cluster.install_release(spec, Credentials.generate())
+    cluster.scale_wrapper("alpha", 1)
+    assert cluster.plugins_applied("alpha") is None  # scaled up, not ready
+    cluster.wait_for_rollout("alpha")
+    assert cluster.plugins_applied("alpha") == report
+
+
+def test_fake_boot_without_a_selection_forgets_the_last_applied_report(cluster):
+    """A pod booted with no plugin selection reconciles nothing, so a stale
+    report from an earlier boot must not survive it."""
+    spec = ReleaseSpec(name="alpha", hostname="h", sslip_hostname="s", motd="m")
+    _bound(cluster)
+    cluster.install_release(spec, Credentials.generate())
+    cluster.scale_wrapper("alpha", 1)
+    cluster.applied["alpha"] = {"selection_sha256": "stale", "plugins": {}}
+    cluster.boot("alpha")
+    assert "alpha" not in cluster.applied
+    assert cluster.plugins_applied("alpha") is None
+    assert cluster.wrapper_status("alpha").running
+
+
+@pytest.mark.parametrize("method", ["run_world_export", "run_world_thumbnail"])
+def test_fake_world_runs_refuse_a_server_with_no_world(cluster, tmp_path, method):
+    """Bound but never installed: no world volume to copy, so no run starts."""
+    _bound(cluster)
+    phases = []
+    run = getattr(cluster, method)
+    with pytest.raises(ClusterError, match="the server has no world yet"):
+        run(
+            "alpha",
+            "0123456789ab",
+            image="img",
+            args=[],
+            dest=tmp_path / "out",
+            timeout=1,
+            on_phase=phases.append,
+        )
+    assert phases == []
+    assert cluster.exports_run == []
+    assert cluster.thumbnails_run == []
+    assert not (tmp_path / "out").exists()
