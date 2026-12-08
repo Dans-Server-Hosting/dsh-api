@@ -198,6 +198,13 @@ def create_app(
 
     Admin = Annotated[str, Depends(current_admin)]
 
+    arbor_cat = (
+        arbor_catalogue
+        or ArborCatalogue(settings.arbor_catalogue_url, settings.arbor_catalogue_ttl_seconds)
+        if settings.arbor
+        else None
+    )
+
     def arbor_fields(name: str) -> dict:
         """What DSH_ARBOR adds to a server's JSON; nothing while it is off."""
         row = db.get_server(name)
@@ -341,12 +348,13 @@ def create_app(
                     link_enabled=body.link_enabled,
                     shared_enabled=body.shared_enabled,
                     arbor_mods=body.arbor_mods,
+                    catalogue=arbor_cat.entries() if body.arbor_mods else None,
                 )
             else:
                 view, admin_password = service.create(
                     tenant, body.name, body.motd, body.operator_username
                 )
-        except ArborNotConfigured as exc:
+        except (ArborNotConfigured, CatalogueUnavailable) as exc:
             raise HTTPException(503, str(exc)) from None
         except InvalidMods as exc:
             raise HTTPException(422, str(exc)) from None
@@ -590,9 +598,7 @@ def create_app(
             arbor_server(tenant, name)
             return {"link_token": service.rotate_link_token(tenant, name)}
 
-        catalogue = arbor_catalogue or ArborCatalogue(
-            settings.arbor_catalogue_url, settings.arbor_catalogue_ttl_seconds
-        )
+        catalogue = arbor_cat
 
         def mod_catalogue() -> list[dict]:
             try:

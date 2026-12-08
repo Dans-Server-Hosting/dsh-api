@@ -172,3 +172,24 @@ class FakeArborCatalogue:
 
     def entries(self) -> list[dict]:
         return list(self._entries)
+
+
+def pin_to_catalogue(
+    mods: Iterable[dict], catalogue: Iterable[dict], game_version: str
+) -> tuple[dict, ...]:
+    """Keep only mods that are exactly a release in ``catalogue``: the same id, URL and
+    SHA-256 as the catalogue entry, for ``game_version``. A caller cannot install a jar
+    the catalogue does not list (the portal sends what it read from the catalogue, but
+    the API is reachable directly). Raises ``InvalidMods`` naming the first mismatch."""
+    by_id = {e["id"]: e for e in catalogue if isinstance(e, dict) and "id" in e}
+    for mod in mods:
+        entry = by_id.get(mod["id"])
+        if entry is None:
+            raise InvalidMods(f"{mod['id']} is not in the mod catalogue")
+        if entry.get("url") != mod["url"] or str(entry.get("sha256", "")).lower() != mod["sha256"]:
+            raise InvalidMods(f"{mod['id']} does not match the catalogue's pinned release")
+        if entry.get("game_version") and entry["game_version"] != game_version:
+            raise InvalidMods(
+                f"{mod['id']} is for game version {entry['game_version']}, not {game_version}"
+            )
+    return tuple(mods)

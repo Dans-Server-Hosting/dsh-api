@@ -18,6 +18,7 @@ from dsh_api.arbor import (
     WrongGameVersion,
     generate_link_token,
     hash_link_token,
+    pin_to_catalogue,
     validate_mods,
 )
 from dsh_api.cluster import (
@@ -238,10 +239,12 @@ class ServerService:
         link_enabled: bool = False,
         shared_enabled: bool = False,
         arbor_mods: list[dict] | None = None,
+        catalogue: list[dict] | None = None,
     ) -> tuple[ServerView, str, str]:
         """``create`` for an Arbor server (RFC 0045): also returns the one-time
         dsh-link token. Raises ``ArborNotConfigured`` without the agent pins and
-        ``InvalidMods`` for a malformed mod list."""
+        ``InvalidMods`` for a malformed mod list or one that is not exactly a
+        release in ``catalogue``."""
         s = self.settings
         if not (
             s.arbor_agent_url
@@ -255,7 +258,9 @@ class ServerService:
         options = {
             "link_enabled": link_enabled,
             "shared_enabled": shared_enabled,
-            "arbor_mods": validate_mods(arbor_mods or ()),
+            "arbor_mods": pin_to_catalogue(
+                validate_mods(arbor_mods or ()), catalogue or (), s.arbor_game_version
+            ),
         }
         return self._create(tenant_id, name, motd, operator_username, options)
 
