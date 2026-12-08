@@ -13,7 +13,12 @@ from dsh_api.config import Limits, Settings
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_SOURCE = (ROOT / "src" / "dsh_api" / "config.py").read_text()
 ROW = re.compile(r"^\| `([A-Z][A-Z0-9_]*)` \| (.+?) \|", re.MULTILINE)
-FLAGS = ("DSH_PLUGIN_SELECTION", "DSH_WORLD_EXPORT")
+FLAGS = ("DSH_PLUGIN_SELECTION", "DSH_WORLD_EXPORT", "DSH_ARBOR")
+FLAG_FIELDS = {
+    "DSH_PLUGIN_SELECTION": "plugin_selection",
+    "DSH_WORLD_EXPORT": "world_export",
+    "DSH_ARBOR": "arbor",
+}
 MODES = {"DSH_WORLD_THUMBNAILS": "manual"}  # a mode, not a flag or a number
 LITERAL = re.compile(r"`[^`<>]+`")  # a `<placeholder>` default is a template, not a value
 
@@ -59,14 +64,14 @@ def test_the_literal_defaults_checked_above_cover_most_of_the_table():
 @pytest.mark.parametrize("value", ["1", "true", "TRUE", "True", "yes", "YES"])
 def test_flags_accept_one_true_and_yes_in_any_case(variable, value):
     s = Settings.from_env({variable: value})
-    assert (s.plugin_selection if variable == "DSH_PLUGIN_SELECTION" else s.world_export) is True
+    assert getattr(s, FLAG_FIELDS[variable]) is True
 
 
 @pytest.mark.parametrize("variable", FLAGS)
 @pytest.mark.parametrize("value", ["", "0", "false", "no", "on", "enabled", " true"])
 def test_any_other_flag_value_is_off(variable, value):
     s = Settings.from_env({variable: value})
-    assert (s.plugin_selection if variable == "DSH_PLUGIN_SELECTION" else s.world_export) is False
+    assert getattr(s, FLAG_FIELDS[variable]) is False
 
 
 def test_public_api_url_overrides_the_domain_and_loses_trailing_slashes():

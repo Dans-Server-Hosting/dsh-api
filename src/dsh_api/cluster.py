@@ -82,6 +82,22 @@ class ReleaseSpec:
     operator_name: str | None = None
     operator_uuid: str | None = None
     default_plugins: tuple[str, ...] = ()
+    server_type: str = "spigot"
+    """``arbor`` installs the official server jar with the Arbor agent (RFC 0045)."""
+    game_version: str = ""
+    arbor_agent_url: str = ""
+    arbor_agent_sha256: str = ""
+    arbor_bridge_url: str = ""
+    arbor_bridge_sha256: str = ""
+    arbor_server_jar_url: str = ""
+    arbor_server_jar_sha1: str = ""
+    arbor_mods: tuple[dict, ...] = ()
+    """``{id, url, sha256}`` per mod; handed to OMCSI as ``URL|SHA256`` entries."""
+
+
+LINK_TOKEN_SECRET = "dsh-link-token"
+"""The Secret in a tenant namespace that carries the dsh-link mod's credentials
+(keys ``DSH_LINK_TOKEN`` and ``DSH_API_URL``, so it can be used as ``envFrom``)."""
 
 
 @dataclass(frozen=True)
@@ -173,6 +189,14 @@ class ClusterBackend(Protocol):
 
     def backup_world(self, name: str, awake: bool) -> Path:
         """Write a tarball of /mcserver to the backup directory; return its path."""
+
+    def write_link_token(self, name: str, token: str, api_url: str) -> None:
+        """Secret ``dsh-link-token`` in the tenant namespace (RFC 0045): the
+        dsh-link mod's token and the API URL it reaches us at. Idempotent."""
+
+    def write_mod_selection(self, name: str, selection_json: str) -> None:
+        """ConfigMap ``<name>-mods`` in the tenant namespace: an Arbor server's
+        mod selection (``selection.json``), reconciled at the next start."""
 
     def write_plugin_selection(self, name: str, selection_json: str) -> None:
         """ConfigMap ``<name>-plugins`` (key ``selection.json``) in the tenant
@@ -376,6 +400,50 @@ def plugin_selection_configmap(name: str, selection_json: str) -> dict:
     }
 
 
+def arbor_helm_args(spec: ReleaseSpec) -> list[str]:
+    """OMCSI's Arbor server type (``SERVER_TYPE=arbor``): the pinned agent and
+    bridge, the official server jar for the game version, and the mods as
+    ``URL|SHA256`` entries. ``--set-string``, so a checksum made only of digits
+    and ``e`` is not read as a number."""
+    values = {
+        "SERVER_TYPE": "arbor",
+        "MINECRAFT_VERSION": spec.game_version,
+        "ARBOR_AGENT_URL": spec.arbor_agent_url,
+        "ARBOR_AGENT_SHA256": spec.arbor_agent_sha256,
+        "ARBOR_BRIDGE_URL": spec.arbor_bridge_url,
+        "ARBOR_BRIDGE_SHA256": spec.arbor_bridge_sha256,
+        "ARBOR_SERVER_JAR_URL": spec.arbor_server_jar_url,
+        "ARBOR_SERVER_JAR_SHA1": spec.arbor_server_jar_sha1,
+        # A bare comma is a list separator to ``helm --set``.
+        "ARBOR_MODS": "\\,".join(f"{m['url']}|{m['sha256']}" for m in spec.arbor_mods),
+    }
+    argv: list[str] = []
+    for key, value in values.items():
+        if value or key == "SERVER_TYPE":
+            argv += ["--set-string", f"minecraftWrapper.env.{key}={value}"]
+    return argv
+
+
+def mod_selection_configmap(name: str, selection_json: str) -> dict:
+    """ConfigMap ``<name>-mods`` (RFC 0045): the Arbor server's mod selection."""
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": f"{name}-mods", "namespace": namespace_for(name)},
+        "data": {"selection.json": selection_json},
+    }
+
+
+def link_token_secret_manifest(name: str, token: str, api_url: str) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": LINK_TOKEN_SECRET, "namespace": namespace_for(name)},
+        "type": "Opaque",
+        "stringData": {"DSH_LINK_TOKEN": token, "DSH_API_URL": api_url},
+    }
+
+
 def helm_install_argv(
     spec: ReleaseSpec, creds: Credentials, omcsi_dir: str, keep_awake: bool = False
 ) -> list[str]:
@@ -405,6 +473,8 @@ def helm_install_argv(
         # A bare comma is a list separator to ``helm --set``; the wrapper wants one string.
         plugins = "\\,".join(spec.default_plugins)
         argv += ["--set", f"minecraftWrapper.env.DEFAULT_PLUGINS={plugins}"]
+    if spec.server_type == "arbor":
+        argv += arbor_helm_args(spec)
     if spec.operator_name:
         argv += ["--set", f"minecraftWrapper.env.OPERATOR_NAME={spec.operator_name}"]
     if spec.operator_uuid:
@@ -765,6 +835,14 @@ class KubectlHelmBackend:
             raise ClusterError("backup is empty; refusing to continue")
         return path
 
+    def write_mod_selection(self, name: str, selection_json: str) -> None:
+        manifest = mod_selection_configmap(name, selection_json)
+        self._run(["kubectl", "apply", "-f", "-"], stdin=json.dumps(manifest))
+
+    def write_link_token(self, name: str, token: str, api_url: str) -> None:
+        manifest = link_token_secret_manifest(name, token, api_url)
+        self._run(["kubectl", "apply", "-f", "-"], stdin=json.dumps(manifest))
+
     def write_plugin_selection(self, name: str, selection_json: str) -> None:
         manifest = plugin_selection_configmap(name, selection_json)
         self._run(["kubectl", "apply", "-f", "-"], stdin=json.dumps(manifest))
@@ -986,6 +1064,10 @@ class FakeClusterBackend:
     players: dict[str, int | None] = field(default_factory=dict)
     selections: dict[str, str] = field(default_factory=dict)
     """Per server, the selection.json in its ConfigMap."""
+    mod_selections: dict[str, str] = field(default_factory=dict)
+    """Per Arbor server, the selection.json in its ``<name>-mods`` ConfigMap."""
+    link_tokens: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """Per server, the (token, API URL) in its ``dsh-link-token`` Secret."""
     applied: dict[str, dict] = field(default_factory=dict)
     """Per server, what its wrapper reports at /api/plugins/applied."""
     commands: list[tuple[str, str]] = field(default_factory=list)
@@ -1084,6 +1166,16 @@ class FakeClusterBackend:
         path = self.backup_dir / f"{name}-{stamp}.tar.gz"
         path.write_bytes(b"fake world of " + name.encode())
         return path
+
+    def write_mod_selection(self, name: str, selection_json: str) -> None:
+        self._op("write_mod_selection", name)
+        self._require_binding(name)
+        self.mod_selections[name] = selection_json
+
+    def write_link_token(self, name: str, token: str, api_url: str) -> None:
+        self._op("write_link_token", name)
+        self._require_binding(name)
+        self.link_tokens[name] = (token, api_url)
 
     def write_plugin_selection(self, name: str, selection_json: str) -> None:
         self._op("write_plugin_selection", name)

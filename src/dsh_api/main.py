@@ -1,7 +1,10 @@
 """FastAPI application. Build it with ``create_app`` (uvicorn: ``--factory``)."""
 
+import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -9,6 +12,15 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from dsh_api import __version__
+from dsh_api.arbor import (
+    ArborCatalogue,
+    ArborNotConfigured,
+    CatalogueUnavailable,
+    InvalidMods,
+    ModNotSelected,
+    UnknownMod,
+    WrongGameVersion,
+)
 from dsh_api.auth import Hs256Validator, InvalidToken, TokenValidator, bearer_token
 from dsh_api.catalog import CatalogUnavailable, DpcCatalog, PluginCatalog
 from dsh_api.cluster import ClusterBackend, ClusterError, KubectlHelmBackend
@@ -23,6 +35,15 @@ from dsh_api.export_service import (
     InvalidArea,
 )
 from dsh_api.feedback import FeedbackNotFound, FeedbackRateLimited, FeedbackService
+from dsh_api.link import (
+    EventSink,
+    LinkError,
+    LinkService,
+    LinkToggles,
+    RateLimiter,
+    WebhookSink,
+    build_link_router,
+)
 from dsh_api.mojang import MojangResolver, UnknownUsername, UuidResolver
 from dsh_api.plugin_service import (
     PluginNotSelected,
@@ -56,6 +77,12 @@ class CreateServer(BaseModel):
     name: str = Field(examples=["myserver"])
     motd: str | None = Field(default=None, max_length=120)
     operator_username: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_]{3,16}$")
+    # Read only while DSH_ARBOR is on (RFC 0045); otherwise ignored, except that
+    # asking for an Arbor server is refused rather than quietly made a Spigot one.
+    server_type: str | None = None
+    link_enabled: bool = False
+    shared_enabled: bool = False
+    arbor_mods: list[dict] | None = None
 
     @field_validator("name")
     @classmethod
@@ -107,6 +134,10 @@ def create_app(
     jobs: JobRunner | None = None,
     catalog: PluginCatalog | None = None,
     export_jobs: JobRunner | None = None,
+    link_sink: EventSink | None = None,
+    arbor_catalogue: ArborCatalogue | None = None,
+    link_rate_clock: Callable[[], float] | None = None,
+    link_now: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     if not settings.node_ip:
@@ -166,6 +197,23 @@ def create_app(
         return tenant
 
     Admin = Annotated[str, Depends(current_admin)]
+
+    def arbor_fields(name: str) -> dict:
+        """What DSH_ARBOR adds to a server's JSON; nothing while it is off."""
+        row = db.get_server(name)
+        if not settings.arbor or row is None:
+            return {}
+        fields: dict = {"server_type": row.server_type, "game_version": row.game_version}
+        if row.server_type == "arbor":
+            fields |= {
+                "link_enabled": row.link_enabled,
+                "shared_enabled": row.shared_enabled,
+                "arbor_mods": list(row.arbor_mods),
+            }
+        return fields
+
+    def server_json(view) -> dict:
+        return {**asdict(view), **arbor_fields(view.name)}
 
     @app.exception_handler(ClusterError)
     def _cluster_error(_: Request, exc: ClusterError) -> JSONResponse:
@@ -272,16 +320,36 @@ def create_app(
 
     @app.get("/api/v1/servers")
     def list_servers(tenant: Tenant) -> list[dict]:
-        return [asdict(s) for s in service.list(tenant)]
+        return [server_json(s) for s in service.list(tenant)]
 
     @app.post("/api/v1/servers", status_code=202)
     def create_server(tenant: Tenant, body: CreateServer) -> dict:
         """Reserve the server and answer at once; ``GET`` reports ``provisioning``
         until the background steps have finished. The admin password is here only."""
+        link_token: str | None = None
         try:
-            view, admin_password = service.create(
-                tenant, body.name, body.motd, body.operator_username
-            )
+            if settings.arbor and body.server_type not in (None, "spigot", "arbor"):
+                raise HTTPException(422, "server_type must be 'spigot' or 'arbor'")
+            if body.server_type == "arbor" and not settings.arbor:
+                raise HTTPException(422, "Arbor servers are not available on this service")
+            if settings.arbor and body.server_type == "arbor":
+                view, admin_password, link_token = service.create_arbor(
+                    tenant,
+                    body.name,
+                    body.motd,
+                    body.operator_username,
+                    link_enabled=body.link_enabled,
+                    shared_enabled=body.shared_enabled,
+                    arbor_mods=body.arbor_mods,
+                )
+            else:
+                view, admin_password = service.create(
+                    tenant, body.name, body.motd, body.operator_username
+                )
+        except ArborNotConfigured as exc:
+            raise HTTPException(503, str(exc)) from None
+        except InvalidMods as exc:
+            raise HTTPException(422, str(exc)) from None
         except TenantAtCap:
             raise HTTPException(
                 403, f"tenant is at its cap of {settings.max_servers_per_tenant} server(s)"
@@ -290,19 +358,26 @@ def create_app(
             raise HTTPException(409, f"the name '{body.name}' is taken") from None
         except UnknownUsername as exc:
             raise HTTPException(422, f"operator username could not be resolved: {exc}") from None
-        return {**asdict(view), "admin_username": "admin", "admin_password": admin_password}
+        created = {
+            **server_json(view),
+            "admin_username": "admin",
+            "admin_password": admin_password,
+        }
+        if link_token is not None:
+            created["link_token"] = link_token  # shown once; only its hash is kept
+        return created
 
     @app.get("/api/v1/servers/{name}")
     def get_server(tenant: Tenant, name: str) -> dict:
         try:
-            return asdict(service.get(tenant, name))
+            return server_json(service.get(tenant, name))
         except ServerNotFound:
             raise HTTPException(404, "no such server") from None
 
     @app.post("/api/v1/servers/{name}/wake", status_code=202)
     def wake_server(tenant: Tenant, name: str) -> dict:
         try:
-            return asdict(service.wake(tenant, name))
+            return server_json(service.wake(tenant, name))
         except ServerNotFound:
             raise HTTPException(404, "no such server") from None
 
@@ -457,6 +532,111 @@ def create_app(
         if if_none_match == etag:
             return Response(status_code=304, headers=headers)
         return FileResponse(path, media_type=media, headers=headers)
+
+    # --- dsh-link (RFC 0045); no routes at all while DSH_ARBOR is off ------------------
+
+    if settings.arbor:
+        link = LinkService(
+            settings,
+            db,
+            link_sink or WebhookSink(),
+            RateLimiter(clock=link_rate_clock) if link_rate_clock else RateLimiter(),
+            **({"clock": link_now} if link_now else {}),
+        )
+        app.state.link = link
+        link.prune()
+        service.after_delete.append(link.limiter.forget)
+
+        def tenant_of(authorization: str | None) -> str:
+            tenant_id = validator.validate(bearer_token(authorization))
+            db.ensure_tenant(tenant_id)
+            return tenant_id
+
+        @app.exception_handler(LinkError)
+        def _link_error(_: Request, exc: LinkError) -> JSONResponse:
+            return exc.response()
+
+        app.include_router(build_link_router(link, tenant_of))
+
+        def arbor_server(tenant: str, name: str):
+            row = service.owned(tenant, name)
+            if row.server_type != "arbor":
+                raise HTTPException(404, "this server has no dsh-link (it is not an Arbor server)")
+            return row
+
+        @app.get("/api/v1/servers/{name}/live")
+        def live_status(tenant: Tenant, name: str) -> dict:
+            """The latest status the server's dsh-link mod sent, its recent
+            signals and events, and the two toggles."""
+            return link.live(arbor_server(tenant, name))
+
+        @app.put("/api/v1/servers/{name}/link")
+        def set_link(tenant: Tenant, name: str, body: LinkToggles) -> dict:
+            """Switch dsh-link and shared data on or off for this server."""
+            row = arbor_server(tenant, name)
+            db.set_link_toggles(name, body.link_enabled, body.shared_enabled)
+            if "events_webhook_url" in body.model_fields_set:
+                db.set_events_webhook(name, body.events_webhook_url)
+            # The webhook is a secret: the event log records that it changed, not what it is.
+            changed = body.model_dump(exclude_none=True, exclude={"events_webhook_url"})
+            if "events_webhook_url" in body.model_fields_set:
+                changed["events_webhook"] = "set" if body.events_webhook_url else "cleared"
+            db.record(tenant, name, "link.toggled", json.dumps(changed))
+            return link.live(db.get_server(name) or row)
+
+        @app.post("/api/v1/servers/{name}/link/token")
+        def rotate_link_token(tenant: Tenant, name: str) -> dict:
+            """A new link token (the old one stops working); shown once."""
+            arbor_server(tenant, name)
+            return {"link_token": service.rotate_link_token(tenant, name)}
+
+        catalogue = arbor_catalogue or ArborCatalogue(
+            settings.arbor_catalogue_url, settings.arbor_catalogue_ttl_seconds
+        )
+
+        def mod_catalogue() -> list[dict]:
+            try:
+                return catalogue.entries()
+            except CatalogueUnavailable as exc:
+                raise HTTPException(503, str(exc)) from None
+
+        @app.get("/v1/arbor/catalogue")
+        def arbor_catalogue_route() -> list[dict]:
+            """The Arbor mods a tenant can install (``catalogue.json`` of the
+            catalogue repo). Public, like the plugin catalog."""
+            return mod_catalogue()
+
+        @app.get("/api/v1/servers/{name}/mods")
+        def server_mods(tenant: Tenant, name: str) -> dict:
+            try:
+                return service.mods(tenant, name)
+            except ServerNotFound:
+                raise HTTPException(404, "no such Arbor server") from None
+
+        @app.put("/api/v1/servers/{name}/mods/{mod_id}")
+        def add_mod(tenant: Tenant, name: str, mod_id: str) -> dict:
+            """Select a mod, pinned to the catalogue's current version, URL and
+            SHA-256; applies at the next start."""
+            try:
+                return service.add_mod(tenant, name, mod_id, mod_catalogue())
+            except ServerNotFound:
+                raise HTTPException(404, "no such Arbor server") from None
+            except UnknownMod as exc:
+                raise HTTPException(404, f"no mod '{exc.mod_id}' in the catalogue") from None
+            except WrongGameVersion as exc:
+                raise HTTPException(422, str(exc)) from None
+
+        @app.delete("/api/v1/servers/{name}/mods/{mod_id}")
+        def remove_mod(tenant: Tenant, name: str, mod_id: str) -> dict:
+            try:
+                return service.remove_mod(tenant, name, mod_id)
+            except ServerNotFound:
+                raise HTTPException(404, "no such Arbor server") from None
+            except ModNotSelected:
+                raise HTTPException(404, f"'{mod_id}' is not installed on this server") from None
+
+        if settings.link_cleanup_seconds > 0:
+            link.start_cleanup(settings.link_cleanup_seconds)
 
     @app.get("/api/v1/me")
     def me(tenant: Tenant) -> dict:

@@ -145,6 +145,41 @@ otherwise split them).
   plugin the API does not know (see `KNOWN_PLUGINS` in `plugins.py`); show
   the name and version and omit the rest.
 
+## Arbor servers (RFC 0045)
+
+Off until `DSH_ARBOR=true`: with it off no route below exists (404), `server_type` is not read
+(asking for `arbor` is a 422) and no response gains a field. On, a server has `server_type`
+(`spigot`, the default, or `arbor`), `game_version` (`26.2` / `26.3`) and, for Arbor,
+`link_enabled`, `shared_enabled` and `arbor_mods` (`{id, url, sha256[, version]}`, https URLs and
+64-hex checksums). Existing rows migrate to Spigot / 26.2.
+
+- `POST /api/v1/servers` with `server_type: "arbor"` (and optionally `link_enabled`,
+  `shared_enabled`, `arbor_mods`) hands OMCSI `SERVER_TYPE=arbor`, the agent, bridge and server-jar
+  pins (`DSH_ARBOR_*`) and the mods as `URL|SHA256` entries, installs no Spigot plugins, and
+  returns `link_token` **once**; only its SHA-256 is stored. The token and `DSH_API_URL` are written
+  to the tenant namespace's Secret `dsh-link-token` (keys `DSH_LINK_TOKEN`, `DSH_API_URL`) before
+  the release is installed.
+- `POST /api/v1/servers/{name}/link/token` rotates it (the old one stops at once; the Secret is
+  written first). `PUT /api/v1/servers/{name}/link` sets `link_enabled`, `shared_enabled` and
+  `events_webhook_url` (a `discord.com/api/webhooks/...` URL, a secret shown back only as its id;
+  `null` clears it). `GET /api/v1/servers/{name}/live` is the portal's view: latest status,
+  hello (versions, mods), signals, events, the toggles and `fresh`.
+- `GET /v1/arbor/catalogue` (public) serves `catalogue.json` from `DSH_ARBOR_CATALOGUE_URL`
+  (cached); `GET /api/v1/servers/{name}/mods`, `PUT|DELETE .../mods/{id}` select a mod pinned to
+  the catalogue's version, URL and SHA-256 and write ConfigMap `<name>-mods` for the next start.
+- `/v1/link/*`, called by the dsh-link mod with `Authorization: Bearer <link token>`; errors are
+  `{"v": 1, "error", "message"}`: `hello`, `status` (1 per 10 s), `signal` (`empty`, `saved`,
+  `stopping`), `events` (10 a second, burst 100, at most 100 per request; kept for the portal
+  and, if the tenant set `events_webhook_url`, posted there; nowhere else), `shared/{ns}/{key}`
+  GET/PUT/DELETE and `shared/{ns}?prefix=&limit=` (JSON objects up to 16 KiB, `if_version` and 409
+  `version_conflict`; 20 calls a second), `chat` POST and long-poll GET (up to 25 s, 24 h kept),
+  `players/{uuid}/privacy` PUT/GET (opted-out players: no events, no shared writes keyed by their
+  UUID, no chat relay; opting out deletes their events and chat lines) and
+  `DELETE players/{uuid}` with the tenant's own UserAuth token (every shared record, chat line and
+  event of that player). `link_disabled` / `shared_disabled` (403) until the tenant opts in.
+- Retention, run at startup and hourly: status and signals 24 h, events 30 days, chat 24 h; shared
+  data until deleted, or until the tenant's last Arbor server is.
+
 ## Running locally
 
 ```sh
@@ -193,6 +228,23 @@ OMCSI checkout at `OMCSI_CHART_DIR` (the image provides all three).
 | `DSH_THUMBNAIL_SIZE` | `128` | blocks a side of the box around spawn the picture shows |
 | `DSH_THUMBNAIL_DAILY_LIMIT` | `3` | runs per server per rolling 24 hours |
 | `DSH_THUMBNAIL_TIMEOUT_SECONDS` | `120` | the API stops a run after this; the pod's own deadline is 900 s |
+| `DSH_ARBOR` | `false` | `true` adds Arbor as a second server type and the `/v1/link` API its mod talks to (see [Arbor servers](#arbor-servers-rfc-0045)); off, every new route is a 404 and no response changes |
+| `DSH_ARBOR_GAME_VERSION` | `26.3` | the game version of an Arbor server |
+| `DSH_ARBOR_AGENT_URL` | *(unset)* | pinned download URL of `arbor-agent.jar`; an Arbor server cannot be created without the six agent pins (503) |
+| `DSH_ARBOR_AGENT_SHA256` | *(unset)* | its SHA-256 |
+| `DSH_ARBOR_BRIDGE_URL` | *(unset)* | pinned download URL of `arbor-bridge.jar` |
+| `DSH_ARBOR_BRIDGE_SHA256` | *(unset)* | its SHA-256 |
+| `DSH_ARBOR_SERVER_JAR_URL` | *(unset)* | the official server jar for `DSH_ARBOR_GAME_VERSION` (`downloads.server.url` in Mojang's version manifest) |
+| `DSH_ARBOR_SERVER_JAR_SHA1` | *(unset)* | its SHA-1 |
+| `DSH_LINK_API_URL` | *(unset: `https://api.<domain>`)* | where the dsh-link mod reaches this API from inside a tenant pod; written to the tenant's `dsh-link-token` Secret as `DSH_API_URL` |
+| `DSH_ARBOR_CATALOGUE_URL` | *(unset)* | raw URL of `catalogue.json` in the Arbor catalogue repo; served by `GET /v1/arbor/catalogue` (503 while unset) |
+| `DSH_ARBOR_CATALOGUE_TTL_SECONDS` | `600` | how long the catalogue is cached |
+| `DSH_LINK_POLL_SECONDS` | `30` | how often the mod is told to send its status |
+| `DSH_LINK_CHAT_WAIT_SECONDS` | `25.0` | the longest a chat long-poll holds |
+| `DSH_LINK_STATUS_RETENTION_HOURS` | `24` | status and signal history kept |
+| `DSH_LINK_EVENT_RETENTION_DAYS` | `30` | events kept |
+| `DSH_LINK_CHAT_RETENTION_HOURS` | `24` | chat lines kept |
+| `DSH_LINK_CLEANUP_SECONDS` | `3600` | how often the retention job prunes dsh-link history (`0`: only at startup) |
 | `DSH_LIMIT_HEAP_GB` | `3` | free-tier profile served by `GET /api/v1/limits` |
 | `DSH_LIMIT_MEMORY_LIMIT_GIB` | `3.5` | " |
 | `DSH_LIMIT_WORLD_QUOTA_GIB` | `5` | " |
