@@ -119,6 +119,31 @@ class Settings:
     thumbnail_size: int = 128
     thumbnail_daily_limit: int = 3
     thumbnail_timeout_seconds: int = 120
+    arbor: bool = False
+    """Arbor as a second server type, and the dsh-link API its mod talks to
+    (RFC 0045). Off: ``server_type`` is not accepted, no response carries the
+    new fields and every ``/v1/link`` and live-status route is a plain 404."""
+    arbor_game_version: str = "26.3"
+    arbor_agent_url: str = ""
+    arbor_agent_sha256: str = ""
+    arbor_bridge_url: str = ""
+    arbor_bridge_sha256: str = ""
+    arbor_server_jar_url: str = ""
+    arbor_server_jar_sha1: str = ""
+    link_api_url: str = ""
+    """Where the dsh-link mod reaches this API from inside a tenant pod
+    (``DSH_API_URL`` there); the in-cluster Service URL in production."""
+    arbor_catalogue_url: str = ""
+    """``catalogue.json`` of the Arbor mod catalogue (raw GitHub URL); empty
+    answers the catalogue route with 503."""
+    arbor_catalogue_ttl_seconds: int = 600
+    link_poll_seconds: int = 30
+    link_chat_wait_seconds: float = 25.0
+    link_status_retention_hours: int = 24
+    link_event_retention_days: int = 30
+    link_chat_retention_hours: int = 24
+    link_cleanup_seconds: int = 3600
+    """How often the retention job runs (0: only at startup)."""
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -166,6 +191,33 @@ class Settings:
             thumbnail_timeout_seconds=int(
                 env.get("DSH_THUMBNAIL_TIMEOUT_SECONDS", cls.thumbnail_timeout_seconds)
             ),
+            arbor=env.get("DSH_ARBOR", "").lower() in ("1", "true", "yes"),
+            arbor_game_version=env.get("DSH_ARBOR_GAME_VERSION", cls.arbor_game_version),
+            arbor_agent_url=env.get("DSH_ARBOR_AGENT_URL", cls.arbor_agent_url),
+            arbor_agent_sha256=env.get("DSH_ARBOR_AGENT_SHA256", cls.arbor_agent_sha256),
+            arbor_bridge_url=env.get("DSH_ARBOR_BRIDGE_URL", cls.arbor_bridge_url),
+            arbor_bridge_sha256=env.get("DSH_ARBOR_BRIDGE_SHA256", cls.arbor_bridge_sha256),
+            arbor_server_jar_url=env.get("DSH_ARBOR_SERVER_JAR_URL", cls.arbor_server_jar_url),
+            arbor_server_jar_sha1=env.get("DSH_ARBOR_SERVER_JAR_SHA1", cls.arbor_server_jar_sha1),
+            link_api_url=env.get("DSH_LINK_API_URL", cls.link_api_url),
+            arbor_catalogue_url=env.get("DSH_ARBOR_CATALOGUE_URL", cls.arbor_catalogue_url),
+            arbor_catalogue_ttl_seconds=int(
+                env.get("DSH_ARBOR_CATALOGUE_TTL_SECONDS", cls.arbor_catalogue_ttl_seconds)
+            ),
+            link_poll_seconds=int(env.get("DSH_LINK_POLL_SECONDS", cls.link_poll_seconds)),
+            link_chat_wait_seconds=float(
+                env.get("DSH_LINK_CHAT_WAIT_SECONDS", cls.link_chat_wait_seconds)
+            ),
+            link_status_retention_hours=int(
+                env.get("DSH_LINK_STATUS_RETENTION_HOURS", cls.link_status_retention_hours)
+            ),
+            link_event_retention_days=int(
+                env.get("DSH_LINK_EVENT_RETENTION_DAYS", cls.link_event_retention_days)
+            ),
+            link_chat_retention_hours=int(
+                env.get("DSH_LINK_CHAT_RETENTION_HOURS", cls.link_chat_retention_hours)
+            ),
+            link_cleanup_seconds=int(env.get("DSH_LINK_CLEANUP_SECONDS", cls.link_cleanup_seconds)),
         )
 
     @property

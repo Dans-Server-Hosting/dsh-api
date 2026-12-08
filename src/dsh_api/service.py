@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
+from dsh_api.arbor import (
+    ArborNotConfigured,
+    ModNotSelected,
+    UnknownMod,
+    WrongGameVersion,
+    generate_link_token,
+    hash_link_token,
+    validate_mods,
+)
 from dsh_api.cluster import (
     ClusterBackend,
     ClusterError,
@@ -215,6 +225,48 @@ class ServerService:
         returns; ``get``/``list`` report ``provisioning`` from the row until
         the job has moved it on.
         """
+        view, password, _ = self._create(tenant_id, name, motd, operator_username, None)
+        return view, password
+
+    def create_arbor(
+        self,
+        tenant_id: str,
+        name: str,
+        motd: str | None,
+        operator_username: str | None,
+        *,
+        link_enabled: bool = False,
+        shared_enabled: bool = False,
+        arbor_mods: list[dict] | None = None,
+    ) -> tuple[ServerView, str, str]:
+        """``create`` for an Arbor server (RFC 0045): also returns the one-time
+        dsh-link token. Raises ``ArborNotConfigured`` without the agent pins and
+        ``InvalidMods`` for a malformed mod list."""
+        s = self.settings
+        if not (
+            s.arbor_agent_url
+            and s.arbor_agent_sha256
+            and s.arbor_bridge_url
+            and s.arbor_bridge_sha256
+            and s.arbor_server_jar_url
+            and s.arbor_server_jar_sha1
+        ):
+            raise ArborNotConfigured("the Arbor agent is not configured on this service")
+        options = {
+            "link_enabled": link_enabled,
+            "shared_enabled": shared_enabled,
+            "arbor_mods": validate_mods(arbor_mods or ()),
+        }
+        return self._create(tenant_id, name, motd, operator_username, options)
+
+    def _create(
+        self,
+        tenant_id: str,
+        name: str,
+        motd: str | None,
+        operator_username: str | None,
+        arbor: dict | None,
+    ) -> tuple[ServerView, str, str | None]:
         self._refuse_create(tenant_id, name)
         if self.cluster.namespace_exists(name):
             raise NameTaken(name)
@@ -230,8 +282,38 @@ class ServerService:
             # With plugin selection on, the defaults are the server's first
             # selection instead: DEFAULT_PLUGINS only ever adds, so a default
             # the tenant removed would come back at every boot.
-            default_plugins=() if self.settings.plugin_selection else self.settings.default_plugins,
+            default_plugins=(
+                ()
+                if self.settings.plugin_selection or arbor is not None
+                else self.settings.default_plugins
+            ),
         )
+        link_token: str | None = None
+        reserve_extra: dict = {}
+        if arbor is not None:
+            # Arbor runs the official jar with the agent: no Spigot plugins, no ViaVersion.
+            s = self.settings
+            spec = replace(
+                spec,
+                server_type="arbor",
+                game_version=s.arbor_game_version,
+                arbor_agent_url=s.arbor_agent_url,
+                arbor_agent_sha256=s.arbor_agent_sha256,
+                arbor_bridge_url=s.arbor_bridge_url,
+                arbor_bridge_sha256=s.arbor_bridge_sha256,
+                arbor_server_jar_url=s.arbor_server_jar_url,
+                arbor_server_jar_sha1=s.arbor_server_jar_sha1,
+                arbor_mods=arbor["arbor_mods"],
+            )
+            link_token = generate_link_token()
+            reserve_extra = {
+                "server_type": "arbor",
+                "game_version": s.arbor_game_version,
+                "link_enabled": arbor["link_enabled"],
+                "shared_enabled": arbor["shared_enabled"],
+                "arbor_mods": arbor["arbor_mods"],
+                "link_token_hash": hash_link_token(link_token),
+            }
         creds = Credentials.generate()
         # The checks above asked kubectl and Mojang, which takes a while; the
         # reservation is what decides between requests that both passed them.
@@ -242,13 +324,17 @@ class ServerService:
             motd,
             operator_username,
             self.settings.max_servers_per_tenant,
+            **reserve_extra,
         )
         if row is None:
             self._refuse_create(tenant_id, name)
             raise NameTaken(name)  # held a moment ago, and already released
         self.db.record(tenant_id, name, "create.requested")
-        self.jobs.submit(self._provision, tenant_id, spec, creds)
-        return self._view(row, with_players=False), creds.admin_password
+        if link_token is None:
+            self.jobs.submit(self._provision, tenant_id, spec, creds)
+        else:
+            self.jobs.submit(self._provision, tenant_id, spec, creds, link_token)
+        return self._view(row, with_players=False), creds.admin_password, link_token
 
     def _refuse_create(self, tenant_id: str, name: str) -> None:
         """Raise why the row says this create cannot go ahead, if it cannot."""
@@ -260,7 +346,13 @@ class ServerService:
         if self.db.get_server(name) is not None:
             raise NameTaken(name)
 
-    def _provision(self, tenant_id: str, spec: ReleaseSpec, creds: Credentials) -> None:
+    def _provision(
+        self,
+        tenant_id: str,
+        spec: ReleaseSpec,
+        creds: Credentials,
+        link_token: str | None = None,
+    ) -> None:
         """The cluster steps, off the request thread. Never raises: the outcome
         is written to the row and the event log, which is where the tenant
         (and the operator) read it from."""
@@ -270,7 +362,9 @@ class ServerService:
             # Before anything namespaced: the API's own permissions in t-<name>.
             self.cluster.grant_tenant_access(name)
             self.cluster.create_credentials(name, creds)
-            if self.settings.plugin_selection:
+            if link_token is not None:
+                self.cluster.write_link_token(name, link_token, self.link_api_url())
+            if self.settings.plugin_selection and spec.server_type != "arbor":
                 self._seed_plugin_selection(name)
             # The profile installs the wrapper asleep and the webapp waits for
             # it, so the release is installed without waiting, the wrapper is
@@ -297,6 +391,76 @@ class ServerService:
         self.cluster.write_plugin_selection(name, text)
         self.db.seed_plugins(name, rows)
         self.db.set_plugin_hashes(name, written=selection_sha256(text))
+
+    def link_api_url(self) -> str:
+        """Where the dsh-link mod reaches this API from inside a tenant pod."""
+        return (self.settings.link_api_url or self.settings.api_url()).rstrip("/")
+
+    def rotate_link_token(self, tenant_id: str, name: str) -> str:
+        """A new dsh-link token for the tenant's Arbor server; the old one stops
+        working at once. The Secret is written first, so a failed write leaves
+        the old token valid. A running mod keeps its old token until it restarts."""
+        row = self.owned(tenant_id, name)
+        if row.server_type != "arbor":
+            raise ServerNotFound(name)
+        if row.status != "ready":
+            raise CreateInProgress(name)
+        token = generate_link_token()
+        self.cluster.write_link_token(name, token, self.link_api_url())
+        self.db.set_link_token_hash(name, hash_link_token(token))
+        self.db.record(tenant_id, name, "link.token.rotated")
+        return token
+
+    # --- Arbor mods (RFC 0045), pinned at selection like plugins (RFC 0020) ----------
+
+    def _arbor_row(self, tenant_id: str, name: str) -> ServerRow:
+        row = self.owned(tenant_id, name)
+        if row.server_type != "arbor":
+            raise ServerNotFound(name)
+        return row
+
+    def mods(self, tenant_id: str, name: str) -> dict:
+        row = self._arbor_row(tenant_id, name)
+        return {"server": name, "game_version": row.game_version, "mods": list(row.arbor_mods)}
+
+    def _save_mods(self, tenant_id: str, row: ServerRow, mods: tuple[dict, ...]) -> dict:
+        text = json.dumps({"version": 1, "mods": list(mods)}, indent=2, sort_keys=True) + "\n"
+        self.cluster.write_mod_selection(row.name, text)
+        self.db.set_arbor_mods(row.name, mods)
+        return {
+            "server": row.name,
+            "game_version": row.game_version,
+            "mods": list(mods),
+            "applies": "next_start",
+        }
+
+    def add_mod(self, tenant_id: str, name: str, mod_id: str, catalogue: list[dict]) -> dict:
+        """Pin the catalogue's current release of ``mod_id``; idempotent for a mod
+        already selected (its pinned release is kept). Takes effect at the next start."""
+        row = self._arbor_row(tenant_id, name)
+        if row.status != "ready":
+            raise CreateInProgress(name)
+        entry = next((e for e in catalogue if e["id"] == mod_id), None)
+        if entry is None:
+            raise UnknownMod(mod_id)
+        if entry["game_version"] and entry["game_version"] != row.game_version:
+            raise WrongGameVersion(mod_id, entry["game_version"], row.game_version)
+        if any(m["id"] == mod_id for m in row.arbor_mods):
+            return self._save_mods(tenant_id, row, row.arbor_mods)
+        pinned = validate_mods([{k: entry[k] for k in ("id", "url", "sha256", "version")}])
+        self.db.record(tenant_id, name, "mod.added", f"{mod_id} {entry['version']}")
+        return self._save_mods(tenant_id, row, (*row.arbor_mods, *pinned))
+
+    def remove_mod(self, tenant_id: str, name: str, mod_id: str) -> dict:
+        row = self._arbor_row(tenant_id, name)
+        if row.status != "ready":
+            raise CreateInProgress(name)
+        if not any(m["id"] == mod_id for m in row.arbor_mods):
+            raise ModNotSelected(mod_id)
+        self.db.record(tenant_id, name, "mod.removed", mod_id)
+        return self._save_mods(
+            tenant_id, row, tuple(m for m in row.arbor_mods if m["id"] != mod_id)
+        )
 
     def _provision_failed(self, tenant_id: str, name: str, detail: str) -> None:
         # The namespace and release are left as they are for inspection; the
