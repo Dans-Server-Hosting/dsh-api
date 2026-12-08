@@ -11,7 +11,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from dsh_api.arbor import InvalidMods, generate_link_token, hash_link_token, validate_mods
+from dsh_api.arbor import (
+    ArborCatalogue,
+    InvalidMods,
+    generate_link_token,
+    hash_link_token,
+    validate_mods,
+)
 from dsh_api.auth import FakeValidator
 from dsh_api.cluster import (
     ReleaseSpec,
@@ -179,7 +185,8 @@ def wall() -> Wall:
 
 @pytest.fixture
 def make_client(db, cluster, resolver, jobs, catalog, sink, ticker, wall):
-    def make(settings: Settings) -> TestClient:
+    def make(settings: Settings, catalogue: object = "test") -> TestClient:
+        # "test": the module's CATALOGUE; None: the app builds its own from settings.
         app = create_app(
             settings,
             db=db,
@@ -191,6 +198,11 @@ def make_client(db, cluster, resolver, jobs, catalog, sink, ticker, wall):
             link_sink=sink,
             link_rate_clock=ticker,
             link_now=wall,
+            arbor_catalogue=ArborCatalogue(
+                "https://example.com/catalogue.json", fetch=lambda url: CATALOGUE
+            )
+            if catalogue == "test"
+            else catalogue,
         )
         return TestClient(app)
 
@@ -1350,7 +1362,7 @@ def test_the_catalogue_is_cached_and_survives_a_failed_refresh():
 
 
 def test_the_catalogue_is_503_when_unset_or_unreadable(make_client, arbor_settings):
-    c = make_client(arbor_settings)  # no DSH_ARBOR_CATALOGUE_URL
+    c = make_client(arbor_settings, catalogue=None)  # no DSH_ARBOR_CATALOGUE_URL
     assert c.get("/v1/arbor/catalogue").status_code == 503
     assert c.put("/api/v1/servers/alpha/mods/homes", headers=ALICE).status_code in (404, 503)
 
@@ -1465,3 +1477,46 @@ def test_tokens_are_random_and_hashed_with_sha256():
     a, b = generate_link_token(), generate_link_token()
     assert a != b and hash_link_token(a) != hash_link_token(b)
     assert len(hash_link_token(a)) == 64
+
+
+# --- create pins mods to the catalogue (a direct API caller cannot install other jars) ----
+
+
+@pytest.mark.parametrize(
+    "mod",
+    [
+        {**MOD, "id": "unknown"},
+        {**MOD, "sha256": "cd" * 32},
+        {**MOD, "url": "https://evil.example.com/homes-0.1.0.jar"},
+        {"id": "old", "url": "https://example.com/old.jar", "sha256": "ef" * 32},
+    ],
+    ids=["unknown-id", "other-sha", "other-url", "wrong-game-version"],
+)
+def test_create_refuses_mods_that_are_not_exactly_a_catalogue_release(client, cluster, mod):
+    resp = client.post(
+        "/api/v1/servers",
+        json={"name": "alpha", "server_type": "arbor", "arbor_mods": [mod]},
+        headers=ALICE,
+    )
+    assert resp.status_code == 422 and cluster.releases == {}
+
+
+def test_create_with_mods_needs_a_readable_catalogue(
+    db, cluster, resolver, jobs, catalog, arbor_settings
+):
+    from dsh_api.arbor import CatalogueUnavailable
+
+    def broken(url):
+        raise CatalogueUnavailable("catalogue down")
+
+    app = create_app(
+        arbor_settings, db=db, cluster=cluster,
+        validator=FakeValidator({"alice-token": "alice"}), uuids=resolver, jobs=jobs,
+        catalog=catalog, arbor_catalogue=ArborCatalogue("https://x/c.json", fetch=broken),
+    )  # fmt: skip
+    resp = TestClient(app).post(
+        "/api/v1/servers",
+        json={"name": "alpha", "server_type": "arbor", "arbor_mods": [MOD]},
+        headers=ALICE,
+    )
+    assert resp.status_code == 503 and cluster.releases == {}
