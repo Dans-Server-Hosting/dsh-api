@@ -175,7 +175,8 @@ Off until `DSH_ARBOR=true`: with it off no route below exists (404), `server_typ
   `version_conflict`; 20 calls a second), `chat` POST and long-poll GET (up to 25 s, 24 h kept),
   `players/{uuid}/privacy` PUT/GET (opted-out players: no events, no shared writes keyed by their
   UUID, no chat relay; opting out deletes their events and chat lines) and
-  `DELETE players/{uuid}` with the tenant's own UserAuth token (every shared record, chat line and
+  `DELETE players/{uuid}` with the tenant's own UserAuth token (every shared record keyed by the UUID
+  or naming it as `by_uuid` in its value, plus every chat line and
   event of that player). `link_disabled` / `shared_disabled` (403) until the tenant opts in.
 - Retention, run at startup and hourly: status and signals 24 h, events 30 days, chat 24 h; shared
   data until deleted, or until the tenant's last Arbor server is.

@@ -1121,6 +1121,21 @@ def test_the_tenant_deletes_every_shared_record_of_a_player(client, jobs, alpha,
         ("homes", uid + "x"),
     ]:
         put(client, alpha, ns, key, {"a": 1})
+    # Name-keyed records that name the player as their setter go too; others stay.
+    put(client, alpha, "warps", "base", {"x": 1, "by_uuid": uid.upper(), "by_name": "Alex"})
+    put(client, alpha, "warps", "spawn", {"x": 2, "by_uuid": OTHER["uuid"]})
+    # Values that are not JSON objects with a string by_uuid must not break the delete.
+    with db._connect() as conn:
+        tenant = conn.execute("SELECT tenant_id FROM link_shared LIMIT 1").fetchone()[0]
+        for key, raw in [("raw", "not json"), ("scalar", "5")]:
+            conn.execute(
+                "INSERT INTO link_shared (tenant_id, namespace, key, value, version, updated_at)"
+                " VALUES (?, 'warps', ?, ?, 1, '2026-01-01T00:00:00+00:00')",
+                (tenant, key, raw),
+            )
+    put(client, alpha, "warps", "numeric", {"by_uuid": 7})
+    # Keys are stored as the client sent them, so an upper-case UUID key must go too.
+    put(client, alpha, "homes", f"{uid.upper()}:bed", {"a": 1})
     post(client, "chat", alpha, player=PLAYER, text="mine")
     post(client, "chat", alpha, player=OTHER, text="theirs")
     post(
@@ -1141,13 +1156,13 @@ def test_the_tenant_deletes_every_shared_record_of_a_player(client, jobs, alpha,
     put(client, bobs, "profiles", uid, {"b": 1})
     resp = client.delete(f"/v1/link/players/{uid.upper()}", headers=ALICE)
     assert resp.status_code == 200
-    assert resp.json() == {"v": 1, "deleted": {"shared": 3, "chat": 1, "events": 1}}
+    assert resp.json() == {"v": 1, "deleted": {"shared": 5, "chat": 1, "events": 1}}
     keys = [
         k["key"]
         for ns in ("homes", "warps", "profiles")
         for k in client.get(f"/v1/link/shared/{ns}", headers=auth(alpha)).json()["keys"]
     ]
-    assert sorted(keys) == sorted([OTHER["uuid"], uid + "x"])
+    assert sorted(keys) == sorted([OTHER["uuid"], uid + "x", "spawn", "raw", "scalar", "numeric"])
     assert [m["text"] for m in db.link_chat_after("alice", 0)] == ["theirs"]
     assert [e["player"]["uuid"] for e in db.recent_link_events("alpha")] == [OTHER["uuid"]]
     assert client.get(f"/v1/link/shared/profiles/{uid}", headers=auth(bobs)).status_code == 200

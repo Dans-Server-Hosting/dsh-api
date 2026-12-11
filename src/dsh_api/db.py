@@ -1200,12 +1200,16 @@ class Database:
 
     def delete_player_data(self, tenant_id: str, uuid: str) -> dict[str, int]:
         """Everything the link holds about one player for one tenant: shared
-        records keyed by the UUID (or ``<uuid>:<anything>``), chat lines, events."""
+        records keyed by the UUID (or ``<uuid>:<anything>``) or naming it as
+        ``by_uuid`` in their JSON value (a warp the player set), chat lines, events."""
+        uuid = uuid.lower()
         with self._connect() as conn:
             shared = conn.execute(
                 "DELETE FROM link_shared WHERE tenant_id = ?"
-                " AND (key = ? OR substr(key, 1, ?) = ?)",
-                (tenant_id, uuid, len(uuid) + 1, uuid + ":"),
+                " AND (lower(key) = ? OR substr(lower(key), 1, ?) = ?"
+                " OR lower(CASE WHEN json_valid(value)"
+                " THEN json_extract(value, '$.by_uuid') END) = ?)",
+                (tenant_id, uuid, len(uuid) + 1, uuid + ":", uuid),
             ).rowcount
             chat = conn.execute(
                 "DELETE FROM link_chat WHERE tenant_id = ? AND player_uuid = ?",
