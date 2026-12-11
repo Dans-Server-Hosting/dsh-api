@@ -1,6 +1,7 @@
 """FastAPI application. Build it with ``create_app`` (uvicorn: ``--factory``)."""
 
 import json
+import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -124,6 +125,14 @@ class CreateExport(BaseModel):
     area: ExportArea | None = None
 
 
+log = logging.getLogger(__name__)
+
+SECRET_KEY_WARNING = (
+    "no DSH_SECRET_KEY (and no JWT secret) is set: tenant secrets such as events "
+    "webhook URLs are stored in plain text; set DSH_SECRET_KEY to encrypt them"
+)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -143,7 +152,10 @@ def create_app(
     if not settings.node_ip:
         # Every server's fallback hostname is <name>.<ip-dashed>.sslip.io.
         raise ValueError("DSH_NODE_IP is required")
-    db = db or Database(settings.db_path)
+    secret_key = settings.secret_key or settings.jwt_secret
+    if not secret_key:
+        log.warning(SECRET_KEY_WARNING)
+    db = db or Database(settings.db_path, secret_key)
     cluster = cluster or KubectlHelmBackend(
         settings.omcsi_dir,
         settings.backup_dir,
