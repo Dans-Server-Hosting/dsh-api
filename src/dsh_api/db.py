@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from dsh_api.sealed import SEALED_PREFIX, SecretBox, open_secret, seal_secret
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tenants (
     id TEXT PRIMARY KEY,
@@ -231,8 +233,9 @@ class ServerRow:
     returned in full."""
 
 
-def _server_row(row: sqlite3.Row) -> ServerRow:
+def _server_row(row: sqlite3.Row, box: SecretBox | None = None) -> ServerRow:
     data = dict(row)
+    data["events_webhook_url"] = open_secret(box, data["events_webhook_url"])
     data["link_enabled"] = bool(data["link_enabled"])
     data["shared_enabled"] = bool(data["shared_enabled"])
     data["arbor_mods"] = tuple(json.loads(data["arbor_mods"] or "[]"))
@@ -329,8 +332,11 @@ class FeedbackRow:
 
 
 class Database:
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, secret_key: str = "") -> None:
+        """``secret_key`` encrypts tenant secrets at rest (the events webhook);
+        empty keeps them in plain text, which only tests and local runs do."""
         self.path = path
+        self._box = SecretBox(secret_key) if secret_key else None
         with self._connect() as conn:
             conn.executescript(SCHEMA)
             for (table, column), alter in MIGRATIONS.items():
@@ -338,6 +344,22 @@ class Database:
                 if column not in present:
                     conn.execute(alter)
             conn.executescript(POST_MIGRATION_SCHEMA)
+            if self._box is not None:
+                self._seal_plain_webhooks(conn)
+
+    def _seal_plain_webhooks(self, conn: sqlite3.Connection) -> None:
+        """Encrypt webhooks stored before encryption existed. Idempotent: a
+        sealed value is left alone."""
+        rows = conn.execute(
+            "SELECT name, events_webhook_url FROM servers WHERE events_webhook_url IS NOT NULL"
+            " AND events_webhook_url NOT LIKE ?",
+            (SEALED_PREFIX + "%",),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "UPDATE servers SET events_webhook_url = ? WHERE name = ?",
+                (seal_secret(self._box, row["events_webhook_url"]), row["name"]),
+            )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -435,7 +457,7 @@ class Database:
     def get_server(self, name: str) -> ServerRow | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM servers WHERE name = ?", (name,)).fetchone()
-        return _server_row(row) if row else None
+        return _server_row(row, self._box) if row else None
 
     def list_servers(self, tenant_id: str) -> list[ServerRow]:
         with self._connect() as conn:
@@ -443,7 +465,7 @@ class Database:
                 "SELECT * FROM servers WHERE tenant_id = ? ORDER BY created_at, name",
                 (tenant_id,),
             ).fetchall()
-        return [_server_row(r) for r in rows]
+        return [_server_row(r, self._box) for r in rows]
 
     def count_servers(self, tenant_id: str) -> int:
         with self._connect() as conn:
@@ -460,14 +482,14 @@ class Database:
                 " ORDER BY created_at, name LIMIT 1",
                 (tenant_id,),
             ).fetchone()
-        return _server_row(row) if row else None
+        return _server_row(row, self._box) if row else None
 
     def list_with_status(self, status: str) -> list[ServerRow]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM servers WHERE status = ? ORDER BY created_at, name", (status,)
             ).fetchall()
-        return [_server_row(r) for r in rows]
+        return [_server_row(r, self._box) for r in rows]
 
     def set_status(self, name: str, status: str) -> None:
         if status not in ROW_STATUSES:
@@ -898,7 +920,7 @@ class Database:
                 "SELECT * FROM servers WHERE link_token_hash = ? AND server_type = 'arbor'",
                 (token_hash,),
             ).fetchone()
-        return _server_row(row) if row else None
+        return _server_row(row, self._box) if row else None
 
     def set_link_token_hash(self, name: str, token_hash: str) -> None:
         with self._connect() as conn:
@@ -923,7 +945,10 @@ class Database:
 
     def set_events_webhook(self, name: str, url: str | None) -> None:
         with self._connect() as conn:
-            conn.execute("UPDATE servers SET events_webhook_url = ? WHERE name = ?", (url, name))
+            conn.execute(
+                "UPDATE servers SET events_webhook_url = ? WHERE name = ?",
+                (seal_secret(self._box, url), name),
+            )
 
     def set_arbor_mods(self, name: str, mods: tuple[dict, ...]) -> None:
         with self._connect() as conn:

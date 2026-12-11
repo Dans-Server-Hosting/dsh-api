@@ -162,8 +162,8 @@ Off until `DSH_ARBOR=true`: with it off no route below exists (404), `server_typ
 - `POST /api/v1/servers/{name}/link/token` rotates it (the old one stops at once; the Secret is
   written first). `PUT /api/v1/servers/{name}/link` sets `link_enabled`, `shared_enabled` and
   `events_webhook_url` (a `discord.com/api/webhooks/...` URL, a secret shown back only as its id;
-  `null` clears it). `GET /api/v1/servers/{name}/live` is the portal's view: latest status,
-  hello (versions, mods), signals, events, the toggles and `fresh`.
+  `null` clears it; stored encrypted, see `DSH_SECRET_KEY`). `GET /api/v1/servers/{name}/live` is
+  the portal's view: latest status, hello (versions, mods), signals, events, the toggles and `fresh`.
 - `GET /v1/arbor/catalogue` (public) serves `catalogue.json` from `DSH_ARBOR_CATALOGUE_URL`
   (cached); `GET /api/v1/servers/{name}/mods`, `PUT|DELETE .../mods/{id}` select a mod pinned to
   the catalogue's version, URL and SHA-256 and write ConfigMap `<name>-mods` for the next start.
@@ -222,6 +222,7 @@ OMCSI checkout at `OMCSI_CHART_DIR` (the image provides all three).
 | `DSH_EXPORT_RETENTION_HOURS` | `72` | how long a finished export is kept |
 | `DSH_EXPORT_TIMEOUT_SECONDS` | `600` | the API stops a run after this; the pod's own deadline is 900 s |
 | `DSH_EXPORT_LINK_SECRET` | *(derived from the JWT secret)* | key for signed download links |
+| `DSH_SECRET_KEY` | *(the JWT secret)* | key that encrypts tenant secrets at rest (the events webhook URL); plain rows are encrypted at start-up (with no key at all, webhooks stay plain and a start-up warning is logged). Changing the key (or the JWT secret, when this is unset) makes stored webhooks read as unset until re-entered |
 | `DSH_PUBLIC_API_URL` | `https://api.<domain>` | where download links point |
 | `DSH_WORLD_THUMBNAILS` | `off` | `off`, `manual` (owners press Refresh) or `auto` (accepted, runs as `manual` until the scheduled sweep is decided); see World thumbnails. Anything else is `off` |
 | `DSH_THUMBNAIL_IMAGE` | `dsh-world-thumbnail:local` | the image built from `export/Dockerfile.thumbnail` |

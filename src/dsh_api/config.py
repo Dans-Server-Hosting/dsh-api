@@ -108,6 +108,8 @@ class Settings:
     export_timeout_seconds: int = 600
     export_link_secret: str = ""
     """Key for signed download links; derived from the JWT secret when unset."""
+    secret_key: str = ""
+    """Encrypts tenant secrets at rest; empty falls back to the JWT secret."""
     public_api_url: str = ""
     """Where download links point; ``https://api.<base_domain>`` when unset."""
     world_thumbnails: str = "off"
@@ -181,6 +183,7 @@ class Settings:
                 env.get("DSH_EXPORT_TIMEOUT_SECONDS", cls.export_timeout_seconds)
             ),
             export_link_secret=env.get("DSH_EXPORT_LINK_SECRET", cls.export_link_secret),
+            secret_key=env.get("DSH_SECRET_KEY", cls.secret_key),
             public_api_url=env.get("DSH_PUBLIC_API_URL", cls.public_api_url),
             world_thumbnails=thumbnail_mode(env.get("DSH_WORLD_THUMBNAILS", cls.world_thumbnails)),
             thumbnail_image=env.get("DSH_THUMBNAIL_IMAGE", cls.thumbnail_image),
