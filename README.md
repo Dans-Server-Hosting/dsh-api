@@ -439,6 +439,9 @@ src/dsh_api/
   catalog.py   the installable plugins: dansplugins.com, cached (real + fake)
   selection.py the selection.json the wrapper reconciles, and its hash
   feedback.py  submit / list / triage user feedback
+  arbor.py     Arbor servers (RFC 0045): the mod selection and the per-server link token
+  link.py      the dsh-link API (RFC 0045) the mod in an Arbor server calls, tenant-scoped
+  sealed.py    tenant secrets at rest (the events webhook), keyed by DSH_SECRET_KEY or the JWT secret
   db.py        SQLite schema and queries
   mojang.py    operator UUID lookup (real + fake)
   plugins.py   default-plugin URLs described for GET /api/v1/default-plugins
