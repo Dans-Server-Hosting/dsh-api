@@ -168,8 +168,9 @@ Off until `DSH_ARBOR=true`: with it off no route below exists (404), `server_typ
   (cached); `GET /api/v1/servers/{name}/mods`, `PUT|DELETE .../mods/{id}` select a mod pinned to
   the catalogue's version, URL and SHA-256 and write ConfigMap `<name>-mods` for the next start.
 - `/v1/link/*`, called by the dsh-link mod with `Authorization: Bearer <link token>`; errors are
-  `{"v": 1, "error", "message"}`: `hello`, `status` (1 per 10 s), `signal` (`empty`, `saved`,
-  `stopping`), `events` (10 a second, burst 100, at most 100 per request; kept for the portal
+  `{"v": 1, "error", "message"}`, and a body that is not strict JSON (`NaN`, an infinity, an
+  unpaired surrogate) or nests more than 64 levels is a 400 `bad_request`: `hello`, `status`
+  (1 per 10 s), `signal` (`empty`, `saved`, `stopping`), `events` (10 a second, burst 100, at most 100 per request; kept for the portal
   and, if the tenant set `events_webhook_url`, posted there; nowhere else), `shared/{ns}/{key}`
   GET/PUT/DELETE and `shared/{ns}?prefix=&limit=` (JSON objects up to 16 KiB, `if_version` and 409
   `version_conflict`; 20 calls a second), `chat` POST and long-poll GET (up to 25 s, 24 h kept),

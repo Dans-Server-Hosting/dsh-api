@@ -857,7 +857,7 @@ def put_raw(client, server, key, value: bytes):
         pytest.param(b'{"x": ' + b"[" * 7000 + b"]" * 7000 + b"}", id="thousands-of-levels"),
     ],
 )
-def test_a_value_that_could_not_be_read_back_is_refused_not_stored(client, alpha, db, value):
+def test_a_value_that_is_not_strict_json_or_too_deep_is_not_stored(client, alpha, db, value):
     resp = put_raw(client, alpha, "k", value)
     assert resp.status_code == 400 and resp.json()["error"] == "bad_request"
     assert db.get_shared("alice", "homes", "k") is None

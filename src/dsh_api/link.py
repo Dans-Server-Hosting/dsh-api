@@ -38,6 +38,8 @@ API_VERSION = 1
 SHARED_VALUE_MAX_BYTES = 16 * 1024
 SHARED_BODY_MAX_BYTES = SHARED_VALUE_MAX_BYTES + 1024
 BODY_MAX_BYTES = 64 * 1024
+BODY_MAX_DEPTH = 64  # nested lists and objects, the body itself included
+INTEGER_MAX = 2**63 - 1  # the largest SQLite holds: no version or cursor is above it
 CHAT_TEXT_MAX = 256
 EVENT_DETAIL_MAX = 256
 EVENTS_PER_REQUEST = 100
@@ -50,6 +52,7 @@ CHAT_POLL_INTERVAL = 0.5
 NAMESPACES = ("homes", "warps", "profiles")
 NAMESPACE_MOD = re.compile(r"^mod:[a-z0-9][a-z0-9_.-]{0,63}$")
 KEY_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+CURSOR_PATTERN = re.compile(r"^[0-9]{1,19}$")
 EVENT_KINDS = ("join", "leave", "death", "advancement")
 SIGNAL_KINDS = ("empty", "saved", "stopping")
 
@@ -193,12 +196,25 @@ def mask_webhook(url: str | None) -> dict:
 # --- parsing --------------------------------------------------------------------
 
 
+def _too_deep(value: Any, levels: int = BODY_MAX_DEPTH) -> bool:
+    if not isinstance(value, dict | list):
+        return False
+    items = value.values() if isinstance(value, dict) else value
+    return levels == 0 or any(_too_deep(item, levels - 1) for item in items)
+
+
 def parse_body(raw: bytes, limit: int = BODY_MAX_BYTES) -> dict:
     if len(raw) > limit:
         raise LinkError(413, "too_large", f"the body is larger than {limit} bytes")
     try:
         body = json.loads(raw or b"null")
-    except (ValueError, UnicodeDecodeError):
+        if _too_deep(body):
+            raise bad_request(f"the body is nested deeper than {BODY_MAX_DEPTH} levels")
+        # Python also reads NaN, infinities and unpaired surrogates, which are not
+        # strict JSON: SQLite cannot store the last, and its json_valid refuses the
+        # others, so deleting a player's data would miss a record holding one.
+        json.dumps(body, allow_nan=False, ensure_ascii=False).encode()
+    except (ValueError, RecursionError):
         raise bad_request("the body must be JSON") from None
     if not isinstance(body, dict):
         raise bad_request("the body must be a JSON object")
@@ -222,9 +238,12 @@ def _number(body: dict, field: str) -> float | None:
     value = body.get(field)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, int | float):
         raise bad_request(f"{field} must be a number")
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:  # an integer past the largest float
+        raise bad_request(f"{field} must be a number") from None
 
 
 def _iso_time(value: Any, field: str, default_now: bool = False) -> str | None:
@@ -234,11 +253,11 @@ def _iso_time(value: Any, field: str, default_now: bool = False) -> str | None:
         raise bad_request(f"{field} must be an ISO-8601 time")
     try:
         at = datetime.fromisoformat(value)
-    except ValueError:
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        return _iso(at.astimezone(UTC))
+    except (ValueError, OverflowError):  # OverflowError: outside years 1-9999 once in UTC
         raise bad_request(f"{field} must be an ISO-8601 time") from None
-    if at.tzinfo is None:
-        at = at.replace(tzinfo=UTC)
-    return _iso(at.astimezone(UTC))
 
 
 def _text(value: Any, field: str, limit: int, required: bool = True) -> str:
@@ -262,6 +281,13 @@ def parse_player(value: Any) -> dict:
     if not isinstance(name, str) or not name or len(name) > PLAYER_NAME_MAX:
         raise bad_request(f"player.name must be 1-{PLAYER_NAME_MAX} characters")
     return {"uuid": player_uuid, "name": name}
+
+
+def parse_cursor(value: str) -> int:
+    # Not str.isdigit(), which also accepts digits int() refuses ("²").
+    if not CURSOR_PATTERN.fullmatch(value) or int(value) > INTEGER_MAX:
+        raise bad_request("after must be a cursor from an earlier answer")
+    return int(value)
 
 
 def parse_uuid(value: str) -> str:
@@ -449,7 +475,11 @@ class LinkService:
         if (
             check
             and if_version is not None
-            and (isinstance(if_version, bool) or not isinstance(if_version, int) or if_version < 1)
+            and (
+                isinstance(if_version, bool)
+                or not isinstance(if_version, int)
+                or not 1 <= if_version <= INTEGER_MAX
+            )
         ):
             raise bad_request("if_version must be a positive integer or null")
         saved = self.db.put_shared(
@@ -665,11 +695,7 @@ def build_link_router(link: LinkService, tenant_of: Callable[[str | None], str])
         authorization: Auth = None, after: str | None = None, wait: float | None = None
     ) -> dict:
         server = await run_in_threadpool(link.authenticate, authorization)
-        cursor = None
-        if after is not None:
-            if not after.isdigit():
-                raise bad_request("after must be a cursor from an earlier answer")
-            cursor = int(after)
+        cursor = None if after is None else parse_cursor(after)
         return await link.chat_poll(server, cursor, wait)
 
     @router.put("/players/{player_uuid}/privacy", status_code=204)
