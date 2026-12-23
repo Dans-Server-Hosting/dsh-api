@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from dsh_api.arbor import (
     ArborCatalogue,
     InvalidMods,
+    clean_catalogue,
     generate_link_token,
     hash_link_token,
     validate_mods,
@@ -372,6 +373,7 @@ def test_an_unknown_server_type_is_refused(client):
         {**MOD, "url": "https://example.com/a,b.jar"},
         {**MOD, "url": "https://example.com/a|b.jar"},
         {**MOD, "url": "https:///m.jar"},
+        {**MOD, "url": "https://ex\u2100mple.com/m.jar"},  # urlsplit itself refuses this host
         {**MOD, "sha256": "abc"},
         {**MOD, "sha256": "zz" * 32},
         {**MOD, "id": "bad id"},
@@ -567,6 +569,19 @@ def test_bodies_must_be_json_objects_with_v_1(client, alpha, raw):
     assert resp.status_code == 400 and resp.json()["error"] == "bad_request"
 
 
+@pytest.mark.parametrize("path", ["hello", "events", "chat"])
+def test_text_with_an_unpaired_surrogate_is_400(client, alpha, path):
+    body = {
+        "v": 1,
+        "arbor_version": "\ud800",
+        "events": [{"kind": "death", "player": PLAYER, "detail": "\ud800"}],
+        "player": PLAYER,
+        "text": "\ud800",
+    }
+    resp = client.post(f"/v1/link/{path}", content=json.dumps(body), headers=auth(alpha))
+    assert resp.status_code == 400 and resp.json()["error"] == "bad_request"
+
+
 def test_unknown_fields_are_ignored(client, alpha):
     assert post(client, "signal", alpha, kind="saved", extra={"x": 1}).status_code == 204
 
@@ -610,7 +625,9 @@ def test_status_is_kept_without_names_and_rate_limited_to_one_per_ten_seconds(
         {"players_online": True},
         {"players_online": "2"},
         {"players_online": 1, "tps": "fast"},
+        {"players_online": 1, "tps": 10**400},  # no float holds it
         {"players_online": 1, "empty_since": "yesterday"},
+        {"players_online": 1, "last_save": "0001-01-01T00:00:00+14:00"},  # before year 1 in UTC
         {"players_online": 1, "uptime_s": 1.5},
     ],
 )
@@ -820,7 +837,41 @@ def test_a_value_must_be_an_object(client, alpha, value):
     assert put(client, alpha, "homes", "k", value).status_code == 400
 
 
-@pytest.mark.parametrize("version", [0, -1, "1", True, 1.5])
+def put_raw(client, server, key, value: bytes):
+    return client.put(
+        f"/v1/link/shared/homes/{key}",
+        content=b'{"v": 1, "value": ' + value + b"}",
+        headers=auth(server),
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(b'{"x": NaN}', id="nan"),
+        pytest.param(b'{"x": -Infinity}', id="infinity"),
+        pytest.param(b'{"x": 1e999}', id="overflows-to-infinity"),
+        pytest.param(b'{"x": "\\ud800"}', id="surrogate"),
+        pytest.param(b'{"\\udfff": 1}', id="surrogate-key"),
+        pytest.param(b'{"x": ' + b"[" * 63 + b"]" * 63 + b"}", id="65-levels"),
+        pytest.param(b'{"x": ' + b"[" * 7000 + b"]" * 7000 + b"}", id="thousands-of-levels"),
+    ],
+)
+def test_a_value_that_is_not_strict_json_or_too_deep_is_not_stored(client, alpha, db, value):
+    resp = put_raw(client, alpha, "k", value)
+    assert resp.status_code == 400 and resp.json()["error"] == "bad_request"
+    assert db.get_shared("alice", "homes", "k") is None
+
+
+def test_a_value_nested_to_the_limit_and_a_surrogate_pair_are_read_back(client, alpha):
+    deep = b'{"x": ' + b"[" * 62 + b"]" * 62 + b"}"  # 64 levels with the body and the value
+    for key, value in (("deep", deep), ("pair", b'{"x": "\\ud83d\\ude00"}')):
+        assert put_raw(client, alpha, key, value).status_code == 200
+        got = client.get(f"/v1/link/shared/homes/{key}", headers=auth(alpha))
+        assert got.status_code == 200 and got.json()["value"] == json.loads(value)
+
+
+@pytest.mark.parametrize("version", [0, -1, "1", True, 1.5, 2**63])
 def test_if_version_must_be_a_positive_integer_or_null(client, alpha, version):
     assert put(client, alpha, "homes", "k", {}, if_version=version).status_code == 400
 
@@ -987,7 +1038,8 @@ def test_chat_text_is_at_most_256_characters(client, alpha):
 
 
 def test_a_bad_cursor_is_400(client, alpha):
-    for after in ("abc", "-1", "1.5"):
+    # The last three pass str.isdigit() but are no id SQLite could have handed out.
+    for after in ("abc", "-1", "1.5", "\u00b2", str(2**63), "9" * 5000):
         assert client.get(f"/v1/link/chat?after={after}", headers=auth(alpha)).status_code == 400
 
 
@@ -1345,6 +1397,11 @@ def test_the_catalogue_lists_the_usable_entries_with_every_field(mods_client):
     assert [e["id"] for e in entries] == ["homes", "warps", "old"]
     assert entries[0] == CATALOGUE[0]
     assert entries[1]["description"] == "" and entries[1]["requires_arbor"] is None
+
+
+def test_an_entry_with_an_unparseable_host_does_not_take_the_catalogue_down():
+    broken = {**CATALOGUE[0], "id": "broken", "url": "https://ex\u2100mple.com/m.jar"}
+    assert [e["id"] for e in clean_catalogue([broken, *CATALOGUE[:2]])] == ["homes", "warps"]
 
 
 def test_the_catalogue_is_cached_and_survives_a_failed_refresh():

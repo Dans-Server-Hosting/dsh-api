@@ -68,7 +68,10 @@ def validate_mods(mods: Iterable[dict]) -> tuple[dict, ...]:
 def _https_url(url: str) -> bool:
     if any(c in url for c in ", |\\\"'{}[]") or not url.isprintable():
         return False
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # a host that normalises to one with a "/", "?", "#", "@" or ":" in it
+        return False
     return parts.scheme == "https" and bool(parts.hostname)
 
 
